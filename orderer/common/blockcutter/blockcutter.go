@@ -7,13 +7,11 @@ SPDX-License-Identifier: Apache-2.0
 package blockcutter
 
 import (
-	"fmt"
 	"time"
 
 	"github.com/hyperledger/fabric/common/channelconfig"
 	"github.com/hyperledger/fabric/common/flogging"
 	"github.com/hyperledger/fabric/core/ledger/kvledger/txmgmt/rwsetutil"
-	"github.com/hyperledger/fabric/orderer/common/resolver"
 	cb "github.com/hyperledger/fabric/protos/common"
 	"github.com/hyperledger/fabric/protos/utils"
 )
@@ -43,11 +41,8 @@ type receiver struct {
 	PendingBatchStartTime time.Time
 	ChannelID             string
 	Metrics               *Metrics
-	readKeyMap            map[string][]int32 //maps readKey -> list of txid
-	writeKeyMap           map[string][]int32 //maps writeKey to list of txid
-	txDepGraph            map[int32][]int32  // txDepGraph[txID] == list of all transactions that this transaction conflicts with
-	reorderList           []int32            //currently unused. Might be used in the future
-	txIDCounter           int32
+	readersByKey          map[stateKey][]int
+	writersByKey          map[stateKey][]int
 }
 
 // NewReceiverImpl creates a Receiver implementation based on the given configtxorderer manager
@@ -56,11 +51,8 @@ func NewReceiverImpl(channelID string, sharedConfigFetcher OrdererConfigFetcher,
 		sharedConfigFetcher: sharedConfigFetcher,
 		Metrics:             metrics,
 		ChannelID:           channelID,
-		readKeyMap:          make(map[string][]int32),
-		writeKeyMap:         make(map[string][]int32),
-		txDepGraph:          make(map[int32][]int32),
-		reorderList:         make([]int32, 4),
-		txIDCounter:         0,
+		readersByKey:        map[stateKey][]int{},
+		writersByKey:        map[stateKey][]int{},
 	}
 }
 
@@ -124,42 +116,20 @@ func (r *receiver) Ordered(msg *cb.Envelope) (messageBatches [][]*cb.Envelope, p
 
 	logger.Debugf("Enqueuing message into batch")
 
-	readSet, writeSet, err := decodeReadWriteSet(msg)
+	reads, writes, err := decodeReadWriteSet(msg)
 	if err != nil {
-		logger.Debugf("readSet or writeSet failed to decode")
+		logger.Debugf("Ordering message without conflict detection: %s", err)
 	} else {
-		txID := r.txIDCounter
-		//Check for WW conflicts
-		for key := range writeSet {
-			_, keyHasBeenWritten := r.writeKeyMap[key]
-			if keyHasBeenWritten {
-				//write-write conflict
-				// return
-				logger.Infof("Write-write conflict detected")
-				return
-			}
+		if r.repeatsPendingUpdate(reads, writes) {
+			logger.Debugf("Dropping transaction that updates a key already updated in this batch")
+			return messageBatches, len(r.pendingBatch) > 0
 		}
-
-		//Check for WR conflicts
-		for key := range readSet {
-			conflictingTransactions, keyHasBeenWritten := r.writeKeyMap[key]
-			if keyHasBeenWritten {
-				//write-read conflict
-				logger.Infof("Write-read conflict detected")
-				r.reorderList = append(r.reorderList, txID)
-				r.txDepGraph[txID] = append(r.txDepGraph[txID], conflictingTransactions...)
-				for confTx := range conflictingTransactions {
-					r.txDepGraph[int32(confTx)] = append(r.txDepGraph[int32(confTx)], txID)
-				}
-			}
+		position := len(r.pendingBatch)
+		for key := range reads {
+			r.readersByKey[key] = append(r.readersByKey[key], position)
 		}
-
-		//Add read-set and write-set to dependency graph
-		for key := range readSet {
-			r.readKeyMap[key] = append(r.readKeyMap[key], txID)
-		}
-		for key := range writeSet {
-			r.writeKeyMap[key] = append(r.writeKeyMap[key], txID)
+		for key := range writes {
+			r.writersByKey[key] = append(r.writersByKey[key], position)
 		}
 	}
 
@@ -174,8 +144,6 @@ func (r *receiver) Ordered(msg *cb.Envelope) (messageBatches [][]*cb.Envelope, p
 		pending = false
 	}
 
-	r.txIDCounter++
-
 	return
 }
 
@@ -185,45 +153,15 @@ func (r *receiver) Cut() []*cb.Envelope {
 	r.PendingBatchStartTime = time.Time{}
 	batch := r.pendingBatch
 
-	enableReorder := true
-	if enableReorder && len(batch) > 1 {
-		//reorder transactions using tarjanSCC and JohnsonCE
-		graph := make([][]int32, r.txIDCounter)
-		invgraph := make([][]int32, r.txIDCounter)
-		for i := int32(0); i < r.txIDCounter; i++ {
-			graph[i] = make([]int32, 0, r.txIDCounter)
-			invgraph[i] = make([]int32, 0, r.txIDCounter)
-		}
-
-		for txID, conflictingTransactions := range r.txDepGraph {
-			for conflictingTxID := range conflictingTransactions {
-				graph[txID] = append(graph[txID], int32(conflictingTxID))
-				invgraph[conflictingTxID] = append(invgraph[conflictingTxID], txID)
-			}
-		}
-
-		scheduleSerializer := resolver.NewResolver(&graph, &invgraph)
-		newSchedule, _ := scheduleSerializer.GetSchedule()
-
-		serializedBatch := make([]*cb.Envelope, len(newSchedule))
-		for i := 0; i < len(newSchedule); i++ {
-			tid := newSchedule[len(newSchedule)-1-i]
-			serializedBatch[i] = batch[tid]
-		}
-
-		logger.Debugf("schedule-> %v", newSchedule)
-		// batch = serializedBatch
+	if len(batch) > 1 {
+		batch = r.readersBeforeWriters(batch)
 	}
 
 	r.pendingBatch = nil
 	r.pendingBatchSizeBytes = 0
 
-	//clear values for next block
-	r.readKeyMap = make(map[string][]int32)
-	r.writeKeyMap = make(map[string][]int32)
-	r.txDepGraph = make(map[int32][]int32)
-	r.reorderList = make([]int32, 4)
-	r.txIDCounter = 0
+	r.readersByKey = map[stateKey][]int{}
+	r.writersByKey = map[stateKey][]int{}
 
 	return batch
 }
@@ -232,41 +170,105 @@ func messageSizeBytes(message *cb.Envelope) uint32 {
 	return uint32(len(message.Payload) + len(message.Signature))
 }
 
-func decodeReadWriteSet(msg *cb.Envelope) (map[string]string, map[string]string, error) {
-	var err error
-	// envBytes := make([]byte, messageSizeBytes(msg))
-	// envBytes, err = proto.Marshal(msg)
-	// if err != nil {
-	// 	logger.Infof("proto data error")
-	// 	return nil, nil, err
-	// }
+type stateKey struct {
+	namespace string
+	key       string
+}
 
-	// payload, err := utils.GetActionFromEnvelopeMsg(msg)
-	envBytes, err := utils.GetBytesEnvelope(msg)
+func decodeReadWriteSet(msg *cb.Envelope) (reads, writes map[stateKey]bool, err error) {
+	action, err := utils.GetActionFromEnvelopeMsg(msg)
 	if err != nil {
-		logger.Infof("Error with getting envBytes: %v", err)
 		return nil, nil, err
 	}
-
 	txRWSet := &rwsetutil.TxRwSet{}
-	err = txRWSet.FromProtoBytes(envBytes)
-	if err != nil {
-		logger.Infof("txrwset error")
+	if err := txRWSet.FromProtoBytes(action.Results); err != nil {
 		return nil, nil, err
 	}
-
-	readSet := make(map[string]string)
-	writeSet := make(map[string]string)
+	reads = map[stateKey]bool{}
+	writes = map[stateKey]bool{}
 	for _, ns := range txRWSet.NsRwSets {
-		for _, write := range ns.KvRwSet.Writes {
-			writeKey := write.GetKey()
-			writeSet[writeKey] = string(write.GetValue())
-		}
 		for _, read := range ns.KvRwSet.Reads {
-			key := read.GetKey()
-			readSet[key] = fmt.Sprintf("%v", read.GetVersion())
+			reads[stateKey{ns.NameSpace, read.GetKey()}] = true
+		}
+		for _, write := range ns.KvRwSet.Writes {
+			writes[stateKey{ns.NameSpace, write.GetKey()}] = true
+		}
+	}
+	return reads, writes, nil
+}
+
+func (r *receiver) repeatsPendingUpdate(reads, writes map[stateKey]bool) bool {
+	for key := range writes {
+		if reads[key] && intersects(r.readersByKey[key], r.writersByKey[key]) {
+			return true
+		}
+	}
+	return false
+}
+
+func intersects(a, b []int) bool {
+	for _, x := range a {
+		for _, y := range b {
+			if x == y {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (r *receiver) readersBeforeWriters(batch []*cb.Envelope) []*cb.Envelope {
+	writersAfter := make([]map[int]bool, len(batch))
+	readersBefore := make([]map[int]bool, len(batch))
+	remaining := map[int]bool{}
+	for i := range batch {
+		writersAfter[i] = map[int]bool{}
+		readersBefore[i] = map[int]bool{}
+		remaining[i] = true
+	}
+	for key, writers := range r.writersByKey {
+		for _, reader := range r.readersByKey[key] {
+			for _, writer := range writers {
+				if reader != writer {
+					writersAfter[reader][writer] = true
+					readersBefore[writer][reader] = true
+				}
+			}
 		}
 	}
 
-	return readSet, writeSet, nil
+	remove := func(i int) {
+		delete(remaining, i)
+		for writer := range writersAfter[i] {
+			delete(readersBefore[writer], i)
+		}
+		for reader := range readersBefore[i] {
+			delete(writersAfter[reader], i)
+		}
+	}
+
+	ordered := make([]*cb.Envelope, 0, len(batch))
+	for len(remaining) > 0 {
+		progressed := false
+		mostConflicted, mostConflicts := -1, -1
+		for i := range batch {
+			if !remaining[i] {
+				continue
+			}
+			if len(readersBefore[i]) == 0 {
+				ordered = append(ordered, batch[i])
+				remove(i)
+				progressed = true
+				continue
+			}
+			if conflicts := len(readersBefore[i]) * len(writersAfter[i]); conflicts > mostConflicts {
+				mostConflicted, mostConflicts = i, conflicts
+			}
+		}
+		if !progressed {
+			logger.Debugf("Dropping transaction at position %d to break a conflict cycle", mostConflicted)
+			remove(mostConflicted)
+		}
+	}
+	return ordered
 }
